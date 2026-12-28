@@ -1,5 +1,7 @@
 # aws-vpn：拋棄式個人 VPN（AWS＋WireGuard）
 
+**語言**：繁體中文 ｜ [English](README.en.md) ｜ [日本語](README.ja.md)
+
 > **本文件給人閱讀**：從零說明整套架構與原理，並附在 AWS 主控台**一步一步手動建置**的 SOP（[第五章](#五從零建置-sop)），不需要任何事前背景。
 >
 > **要讓 AI 代理建置或維護**（Claude Code、Codex 等）：不必讀本文件，直接叫它讀 [AGENTS.md](AGENTS.md)，那一頁是寫給 AI 照著操作的。
