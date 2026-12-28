@@ -1,0 +1,468 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  拋棄式個人 VPN（WireGuard）。點網址開一台 EC2，用完銷毀；
+  設定檔存 S3，由控制頁顯示 QR Code 與限時下載連結。
+
+Parameters:
+  GoogleClientId:
+    Type: String
+    Default: ""
+    Description: （選填）Google OAuth 用戶端 ID。填了就用 Google 登入，控制頁網址要加進該用戶端的「已授權的 JavaScript 來源」；留空則用 AccessKey 密碼
+  AllowedEmails:
+    Type: String
+    Default: ""
+    Description: （用 Google 登入時必填）允許開關機的 Google 帳號，多個用逗號分隔
+  AccessKey:
+    Type: String
+    Default: ""
+    NoEcho: true
+    AllowedPattern: "^$|^[A-Za-z0-9_-]{16,}$"
+    ConstraintDescription: 空白，或至少 16 碼英數字（可含 _ -）
+    Description: （不用 Google 登入時必填）控制頁密碼，至少 16 碼英數字
+  InstanceType:
+    Type: String
+    Default: t4g.nano
+  AmiParameter:
+    Type: String
+    Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id
+    Description: 映像檔 ID 的 SSM 公開參數；每次開機自動取最新版（機型為 x86 時改 amd64）
+  MaxMinutes:
+    Type: Number
+    Default: 120
+    MinValue: 3
+    MaxValue: 1440
+    Description: 開機後最長存活分鐘數（整數），時間到一律銷毀（就算還在用）
+  IdleMinutes:
+    Type: Number
+    Default: 30
+    MinValue: 2
+    MaxValue: 240
+    Description: WireGuard 通道關閉後幾分鐘（整數）自動銷毀；通道開著視為使用中
+  WireGuardPort:
+    Type: Number
+    Default: 51820
+    MinValue: 1024
+    MaxValue: 65535
+
+Rules:
+  AuthRequired:
+    Assertions:
+      - Assert: !Or
+          - !Not [!Equals [!Ref GoogleClientId, ""]]
+          - !Not [!Equals [!Ref AccessKey, ""]]
+        AssertDescription: GoogleClientId 與 AccessKey 至少要填一個
+      - Assert: !Or
+          - !Equals [!Ref GoogleClientId, ""]
+          - !Not [!Equals [!Ref AllowedEmails, ""]]
+        AssertDescription: 用 Google 登入時 AllowedEmails 必填
+
+Resources:
+  # ---------- 專用網路（VPC 本身不收費）----------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.200.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{ Key: Name, Value: !Ref "AWS::StackName" }]
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties:
+      RouteTableId: !Ref RouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  # 兩個可用區：一區沒有該機型或容量不足時，控制端會換另一區
+  SubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.200.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags: [{ Key: Name, Value: !Sub "${AWS::StackName}-a" }]
+
+  SubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.200.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags: [{ Key: Name, Value: !Sub "${AWS::StackName}-b" }]
+
+  SubnetARoute:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetA
+      RouteTableId: !Ref RouteTable
+
+  SubnetBRoute:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetB
+      RouteTableId: !Ref RouteTable
+
+  # ---------- 設定檔暫存區 ----------
+  ConfigBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-configs
+            Status: Enabled
+            ExpirationInDays: 1
+
+  ConfigBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ConfigBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt ConfigBucket.Arn, !Sub "${ConfigBucket.Arn}/*"]
+            Condition:
+              Bool: { "aws:SecureTransport": "false" }
+
+  # ---------- VPN 機器 ----------
+  VpnSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: aws-vpn WireGuard (no SSH; use SSM Session Manager)
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: udp
+          FromPort: !Ref WireGuardPort
+          ToPort: !Ref WireGuardPort
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-wg"
+
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: put-config
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub "${ConfigBucket.Arn}/*"
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref InstanceRole]
+
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Sub "resolve:ssm:${AmiParameter}"
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile: { Arn: !GetAtt InstanceProfile.Arn }
+        SecurityGroupIds: [!Ref VpnSecurityGroup]
+        InstanceInitiatedShutdownBehavior: terminate
+        MetadataOptions:
+          HttpTokens: required
+          HttpEndpoint: enabled
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - { Key: Name, Value: !Sub "${AWS::StackName}-wg" }
+              - { Key: aws-vpn, Value: !Ref "AWS::StackName" }
+          - ResourceType: volume
+            Tags:
+              - { Key: aws-vpn, Value: !Ref "AWS::StackName" }
+        UserData:
+          Fn::Base64: !Sub |
+              #!/bin/bash
+              # 不用 -x：避免私鑰進 user-data 日誌與主控台輸出
+              set -Eeuo pipefail
+              exec > >(tee /var/log/aws-vpn.log) 2>&1
+              # 任何一步失敗就關機（＝銷毀），不留半套機器
+              trap 'echo "[aws-vpn] FAILED at line $LINENO"; shutdown -h now' ERR
+              echo "[aws-vpn] start $(date -Is)"
+
+              # 1. 最長存活時間（時間到關機＝銷毀）；機器若被重開，排程會消失，由 Lambda 定時檢查補位
+              shutdown -h +${MaxMinutes} "aws-vpn max lifetime reached" || true
+
+              # 2. 安裝（官方套件庫，不用第三方腳本）
+              export DEBIAN_FRONTEND=noninteractive
+              APT="apt-get -o DPkg::Lock::Timeout=600 -y"
+              $APT update
+              $APT install --no-install-recommends wireguard-tools iptables qrencode python3-boto3
+
+              # 3. 取得公網 IP、區域、機器 ID（IMDSv2）
+              TOKEN=$(curl -sf --retry 5 -X PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 600")
+              md() { curl -sf --retry 5 -H "X-aws-ec2-metadata-token: $TOKEN" "http://169.254.169.254/latest/meta-data/$1"; }
+              PUBLIC_IP=$(md public-ipv4)
+              [ -n "$PUBLIC_IP" ]
+              INSTANCE_ID=$(md instance-id)
+              REGION=$(md placement/region)
+              NIC=$(ip -4 route show default | awk '{print $5; exit}')
+
+              # 4. 產生金鑰與設定
+              umask 077
+              mkdir -p /etc/wireguard && cd /etc/wireguard
+              wg genkey | tee server.key | wg pubkey > server.pub
+              wg genkey | tee client.key | wg pubkey > client.pub
+              wg genpsk > client.psk
+
+              cat > wg0.conf <<CONF
+              [Interface]
+              Address = 10.66.66.1/24
+              ListenPort = ${WireGuardPort}
+              MTU = 1420
+              PrivateKey = $(cat server.key)
+              PostUp = iptables -t nat -A POSTROUTING -s 10.66.66.0/24 -o $NIC -j MASQUERADE
+              PostDown = iptables -t nat -D POSTROUTING -s 10.66.66.0/24 -o $NIC -j MASQUERADE
+
+              [Peer]
+              PublicKey = $(cat client.pub)
+              PresharedKey = $(cat client.psk)
+              AllowedIPs = 10.66.66.2/32
+              CONF
+
+              # AllowedIPs 含 ::/0：IPv6 也進通道（伺服器不轉 IPv6，封包被丟棄、應用程式退回 IPv4），避免繞過 VPN
+              cat > client.conf <<CONF
+              [Interface]
+              PrivateKey = $(cat client.key)
+              Address = 10.66.66.2/32
+              DNS = 1.1.1.1, 8.8.8.8
+              MTU = 1420
+
+              [Peer]
+              PublicKey = $(cat server.pub)
+              PresharedKey = $(cat client.psk)
+              Endpoint = $PUBLIC_IP:${WireGuardPort}
+              AllowedIPs = 0.0.0.0/0, ::/0
+              PersistentKeepalive = 25
+              CONF
+
+              echo "net.ipv4.ip_forward=1" > /etc/sysctl.d/99-aws-vpn.conf
+              sysctl -p /etc/sysctl.d/99-aws-vpn.conf
+              systemctl enable --now wg-quick@wg0
+
+              # 5. 閒置偵測：每分鐘檢查，超過 IdleMinutes 沒握手（＝通道關閉）就關機
+              cat > /usr/local/sbin/aws-vpn-idle <<'IDLE'
+              #!/bin/bash
+              LIMIT=$((${IdleMinutes} * 60))
+              NOW=$(date +%s)
+              LAST=$(wg show wg0 latest-handshakes | awk '{print $2}' | sort -n | tail -1)
+              BOOT=$(stat -c %Y /etc/wireguard/client.conf)
+              [ -z "$LAST" ] || [ "$LAST" = "0" ] && LAST=$BOOT
+              if [ $((NOW - LAST)) -gt $LIMIT ]; then
+                logger -t aws-vpn "idle $((NOW - LAST))s > $LIMIT s, shutting down"
+                shutdown -h now
+              fi
+              IDLE
+              chmod 755 /usr/local/sbin/aws-vpn-idle
+              cat > /etc/systemd/system/aws-vpn-idle.service <<'UNIT'
+              [Unit]
+              Description=aws-vpn idle check
+              [Service]
+              Type=oneshot
+              ExecStart=/usr/local/sbin/aws-vpn-idle
+              UNIT
+              cat > /etc/systemd/system/aws-vpn-idle.timer <<'UNIT'
+              [Unit]
+              Description=aws-vpn idle check every minute
+              [Timer]
+              OnBootSec=1min
+              OnUnitActiveSec=1min
+              [Install]
+              WantedBy=timers.target
+              UNIT
+              systemctl daemon-reload
+              systemctl enable --now aws-vpn-idle.timer
+
+              # 6. 設定檔與 QR Code 上傳到 S3（控制頁讀取）
+              qrencode -t SVG -o client.svg < client.conf
+              python3 - "$REGION" "${ConfigBucket}" "$INSTANCE_ID" <<'PY'
+              import sys, boto3
+              region, bucket, iid = sys.argv[1:4]
+              s3 = boto3.client("s3", region_name=region)
+              # 先傳 QR 再傳 conf：控制頁以 conf 存在判斷就緒，避免 QR 圖還沒到
+              for name, ctype in (("client.svg", "image/svg+xml"), ("client.conf", "text/plain")):
+                  with open(f"/etc/wireguard/{name}", "rb") as f:
+                      s3.put_object(Bucket=bucket, Key=f"{iid}/{name}", Body=f.read(), ContentType=ctype)
+              PY
+              echo "[aws-vpn] ready $(date -Is)"
+
+  # ---------- 控制端 Lambda ----------
+  ControllerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: control-vpn
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # 只能用本範本的啟動範本開機
+              - Effect: Allow
+                Action: ec2:RunInstances
+                Resource: !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"
+                Condition:
+                  ArnLike:
+                    ec2:LaunchTemplate: !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/${LaunchTemplate}"
+              - Effect: Allow
+                Action: ec2:RunInstances
+                Resource:
+                  - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/${LaunchTemplate}"
+                  - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:subnet/${SubnetA}"
+                  - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:subnet/${SubnetB}"
+                  - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${VpnSecurityGroup}"
+                  - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*"
+                  - !Sub "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:volume/*"
+                  - !Sub "arn:aws:ec2:${AWS::Region}::image/*"
+              - Effect: Allow
+                Action: ec2:DescribeInstances
+                Resource: "*"
+              - Effect: Allow
+                Action: ec2:CreateTags
+                Resource: "*"
+                Condition:
+                  StringEquals: { "ec2:CreateAction": RunInstances }
+              - Effect: Allow
+                Action: ec2:TerminateInstances
+                Resource: "*"
+                Condition:
+                  StringEquals: { "aws:ResourceTag/aws-vpn": !Ref "AWS::StackName" }
+              - Effect: Allow
+                Action: [ssm:GetParameters, ssm:GetParameter]
+                Resource: !Sub "arn:aws:ssm:${AWS::Region}::parameter${AmiParameter}"
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt InstanceRole.Arn
+              - Effect: Allow
+                Action: [s3:GetObject, s3:DeleteObject]
+                Resource: !Sub "${ConfigBucket.Arn}/*"
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt ConfigBucket.Arn
+
+  Controller:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: aws-vpn 控制端（start / status / stop）
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: index.handler
+      Timeout: 15
+      MemorySize: 128
+      Role: !GetAtt ControllerRole.Arn
+      Environment:
+        Variables:
+          GOOGLE_CLIENT_ID: !Ref GoogleClientId
+          ALLOWED_EMAILS: !Ref AllowedEmails
+          ACCESS_KEY: !Ref AccessKey
+          INSTANCE_TAG: !Ref "AWS::StackName"
+          LAUNCH_TEMPLATE_ID: !Ref LaunchTemplate
+          SUBNET_IDS: !Sub "${SubnetA},${SubnetB}"
+          CONFIG_BUCKET: !Ref ConfigBucket
+          MAX_MINUTES: !Ref MaxMinutes
+          IDLE_MINUTES: !Ref IdleMinutes
+      Code:
+        # 佔位程式碼；實際程式碼 lambda/index.py 由 deploy.ps1 上傳（範本不會覆蓋它）
+        ZipFile: |
+          # 佔位：實際程式碼在 lambda/index.py，由 deploy.ps1 上傳
+          def handler(event, context):
+              return {"statusCode": 503, "body": "not deployed yet"}
+
+  # 外部保護：每 10 分鐘檢查一次，超時或開機失敗卡住的機器直接銷毀（免費額度內）
+  SweepSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: aws-vpn 定時檢查超時機器
+      ScheduleExpression: rate(10 minutes)
+      Targets:
+        - Id: controller
+          Arn: !GetAtt Controller.Arn
+
+  SweepPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Controller
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt SweepSchedule.Arn
+
+  ControllerUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !GetAtt Controller.Arn
+      AuthType: NONE
+
+  ControllerUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Controller
+      Action: lambda:InvokeFunctionUrl
+      Principal: "*"
+      FunctionUrlAuthType: NONE
+
+  ControllerInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Controller
+      Action: lambda:InvokeFunction
+      Principal: "*"
+      InvokedViaFunctionUrl: true
+
+Outputs:
+  ControllerFunction:
+    Value: !Ref Controller
+  ControllerUrl:
+    Value: !GetAtt ControllerUrl.FunctionUrl
+  ConfigBucket:
+    Value: !Ref ConfigBucket
+  LaunchTemplateId:
+    Value: !Ref LaunchTemplate

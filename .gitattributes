@@ -1,0 +1,9 @@
+# 在 Linux 上執行或貼進 AWS 的檔案一律 LF：Windows clone 時若被轉成 CRLF，bash 腳本會執行失敗
+*.sh    text eol=lf
+*.py    text eol=lf
+*.yaml  text eol=lf
+*.json  text eol=lf
+*.md    text eol=lf
+*.drawio text eol=lf
+*.ps1   text eol=crlf
+*.png   binary

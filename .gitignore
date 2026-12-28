@@ -1,0 +1,7 @@
+*.local.txt
+*.local.html
+*.conf
+CLAUDE.md
+out.json
+params.json
+*.zip

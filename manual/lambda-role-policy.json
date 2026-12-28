@@ -1,0 +1,65 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "RunOnlyWithThisLaunchTemplate",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": "arn:aws:ec2:<區域>:<帳號 ID>:instance/*",
+      "Condition": {
+        "ArnLike": { "ec2:LaunchTemplate": "arn:aws:ec2:<區域>:<帳號 ID>:launch-template/<啟動範本 ID>" }
+      }
+    },
+    {
+      "Sid": "RunInstancesRelatedResources",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": [
+        "arn:aws:ec2:<區域>:<帳號 ID>:launch-template/<啟動範本 ID>",
+        "arn:aws:ec2:<區域>:<帳號 ID>:subnet/*",
+        "arn:aws:ec2:<區域>:<帳號 ID>:security-group/*",
+        "arn:aws:ec2:<區域>:<帳號 ID>:network-interface/*",
+        "arn:aws:ec2:<區域>:<帳號 ID>:volume/*",
+        "arn:aws:ec2:<區域>::image/*"
+      ]
+    },
+    {
+      "Sid": "TagOnLaunch",
+      "Effect": "Allow",
+      "Action": "ec2:CreateTags",
+      "Resource": "*",
+      "Condition": { "StringEquals": { "ec2:CreateAction": "RunInstances" } }
+    },
+    {
+      "Sid": "DescribeInstances",
+      "Effect": "Allow",
+      "Action": "ec2:DescribeInstances",
+      "Resource": "*"
+    },
+    {
+      "Sid": "TerminateOnlyTagged",
+      "Effect": "Allow",
+      "Action": "ec2:TerminateInstances",
+      "Resource": "*",
+      "Condition": { "StringEquals": { "aws:ResourceTag/aws-vpn": "wg" } }
+    },
+    {
+      "Sid": "PassEc2Role",
+      "Effect": "Allow",
+      "Action": "iam:PassRole",
+      "Resource": "arn:aws:iam::<帳號 ID>:role/<EC2 角色名稱>"
+    },
+    {
+      "Sid": "ConfigFiles",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:DeleteObject"],
+      "Resource": "arn:aws:s3:::<你的 bucket 名稱>/*"
+    },
+    {
+      "Sid": "ListConfigBucket",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::<你的 bucket 名稱>"
+    }
+  ]
+}
