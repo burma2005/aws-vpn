@@ -79,7 +79,7 @@
             <Array as="points"><mxPoint x="540" y="346" /><mxPoint x="540" y="100" /><mxPoint x="132" y="100" /></Array>
           </mxGeometry>
         </mxCell>
-        <mxCell id="e_https" value="HTTPS 控制頁（帶 Google ID Token）" style="endArrow=none;html=1;strokeWidth=1.5;strokeColor=#545B64;fontSize=11;fontColor=#232F3E;labelBackgroundColor=#FFFFFF;edgeStyle=orthogonalEdgeStyle;rounded=0;exitX=1;exitY=0.85;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="user" target="lambda">
+        <mxCell id="e_https" value="HTTPS 控制頁（帶 Google ID Token 或密碼）" style="endArrow=none;html=1;strokeWidth=1.5;strokeColor=#545B64;fontSize=11;fontColor=#232F3E;labelBackgroundColor=#FFFFFF;edgeStyle=orthogonalEdgeStyle;rounded=0;exitX=1;exitY=0.85;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="user" target="lambda">
           <mxGeometry x="-0.4" relative="1" as="geometry">
             <Array as="points"><mxPoint x="450" y="387" /></Array>
           </mxGeometry>

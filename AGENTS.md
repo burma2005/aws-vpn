@@ -188,7 +188,13 @@ aws cloudformation deploy ... --parameter-overrides IdleMinutes=30 MaxMinutes=12
 REGION=ap-northeast-1; STACK=aws-vpn
 BUCKET=$(aws cloudformation describe-stacks --stack-name $STACK --region $REGION \
   --query "Stacks[0].Outputs[?OutputKey=='ConfigBucket'].OutputValue | [0]" --output text)
-# 先確認沒有主機在跑、清空 bucket，否則 stack 刪除會失敗
+# 先關掉還在跑的主機、清空 bucket，否則 stack 刪除會失敗（主機占用子網路與安全群組）
+IDS=$(aws ec2 describe-instances --region $REGION --filters Name=tag:aws-vpn,Values=$STACK \
+  Name=instance-state-name,Values=pending,running --query "Reservations[].Instances[].InstanceId" --output text)
+if [ -n "$IDS" ]; then
+  aws ec2 terminate-instances --region $REGION --instance-ids $IDS
+  aws ec2 wait instance-terminated --region $REGION --instance-ids $IDS
+fi
 aws s3 rm s3://$BUCKET --recursive --region $REGION
 FN=$(aws cloudformation describe-stacks --stack-name $STACK --region $REGION \
   --query "Stacks[0].Outputs[?OutputKey=='ControllerFunction'].OutputValue | [0]" --output text)

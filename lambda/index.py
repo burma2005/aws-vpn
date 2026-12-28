@@ -33,9 +33,10 @@ if(h){T=h;ui(1);go("status")}else ui(0)}};
 async function go(a){clearTimeout(P);o.textContent="處理中…";
 const r=await fetch("/",{method:"POST",
 headers:{Authorization:"Bearer "+T},body:JSON.stringify({action:a})});
-if(r.status==401||r.status==403){const d=await r.json();ui(0);o.textContent=d.err;
+let d;try{d=await r.json()}catch(e){o.textContent="伺服器錯誤（"+r.status+"），請稍後按「狀態」重試";return}
+if(r.status==401||r.status==403){ui(0);o.textContent=d.err;
 if(MODE=="google")google.accounts.id.disableAutoSelect();return}
-const d=await r.json();if(d.err){o.textContent=d.err;return}
+if(d.err){o.textContent=d.err;return}
 if(d.state=="none")o.innerHTML="<p>"+(d.msg||"目前沒有 VPN 機器")+"</p>";
 else if(d.state=="boot"){o.innerHTML="<p>開機中… "+d.id+"（約 75 秒，自動更新）</p>";
 P=setTimeout(()=>go("status"),10000)}
@@ -118,12 +119,12 @@ def handler(event, context):
     deny = who(event)
     if deny:
         return out({"err": deny[1]}, deny[0])
-    b = event.get("body") or "{}"
-    if event.get("isBase64Encoded"):
-        b = base64.b64decode(b).decode()
     try:
+        b = event.get("body") or "{}"
+        if event.get("isBase64Encoded"):
+            b = base64.b64decode(b).decode()
         a = json.loads(b).get("action", "status")
-    except (ValueError, AttributeError):
+    except (ValueError, AttributeError):  # 含 base64 格式錯誤與非 UTF-8 內容
         return out({"err": "請求格式錯誤"}, 400)
     sweep()
     if a == "stop":

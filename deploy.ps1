@@ -39,6 +39,17 @@ if (-not $exists) {
     if ([int]$azs -lt 2) { throw "區域 $Region 只有 $azs 個可用區提供 t4g.nano，範本需要 2 個。請換區域" }
 }
 
+# -RotateKey 只適用密碼模式：有設 Google 用戶端 ID 時 Lambda 以 Google 登入為準，產生的密碼用不到
+if ($RotateKey) {
+    $gid = $GoogleClientId
+    if (-not $gid -and $exists) {
+        $gid = aws cloudformation describe-stacks --stack-name $StackName --region $Region `
+            --query "Stacks[0].Parameters[?ParameterKey=='GoogleClientId'].ParameterValue | [0]" --output text
+        if ($gid -eq "None") { $gid = "" }
+    }
+    if ($gid) { throw "這套是 Google 登入模式，-RotateKey 只適用密碼模式" }
+}
+
 # 密碼模式：第一次部署又沒給 Google 用戶端 ID、也沒給密碼 → 自動產生；-RotateKey 也重新產生
 if ((-not $exists -and -not $GoogleClientId -and -not $AccessKey) -or $RotateKey) {
     $bytes = New-Object byte[] 24

@@ -340,7 +340,7 @@ flowchart TD
 - **猜不到**：網址中間是 32 個隨機字元（約 6×10⁴⁹ 種組合）；AWS 用的是共用的萬用憑證（`*.lambda-url.<區域>.on.aws`），你的網址不會出現在任何公開的憑證紀錄裡。對方只能從外流拿到網址
 - **預防外流**：不要把控制頁網址貼到公開的地方，截圖時遮住網址列；頁面已設定不把網址透過 Referer 帶給其他網站
 - **提早發現**：到「Billing and Cost Management」→「Budgets」建一個每月費用警示（例如超過 US$5 寄信），任何異常費用都會通知你
-- **出事時先止血**：Lambda →「Configuration」→「Function URL」→「Edit」→ Auth type 改成 **AWS_IAM** → Save。控制頁立刻打不開，請求在叫起 Lambda 之前就被擋掉，不再計費
+- **出事時先止血**：Lambda →「Configuration」→「Function URL」→「Edit」→ Auth type 改成 **AWS_IAM** → Save。控制頁立刻打不開，請求在叫起 Lambda 之前就被擋掉，不再計費。之後要恢復同一個網址，改回 **NONE** 即可（CloudFormation 部署的再跑 `deploy.ps1` 不會自動改回來）；要換網址看下一點
 - **換新網址**：
   - 主控台手動建置：同一個畫面「Delete」刪掉 Function URL，再照步驟 9 重新建立。新網址是另一串隨機字元，舊網址從此失效。接著更新書籤；Google 模式要把新網址加進 OAuth 用戶端的 JavaScript 來源（步驟 10）
   - CloudFormation 部署：刪除整個 stack 後用 `deploy.ps1` 重建（約 5 分鐘），書籤檔會寫入新網址；密碼模式會一起產生新密碼。Google 模式一樣要更新 JavaScript 來源
@@ -912,73 +912,56 @@ aws cloudformation delete-stack --stack-name aws-vpn --region ap-northeast-1   #
 
 ## 七、驗證紀錄
 
-時間皆為台灣時間（UTC+8）。
+以下是這套實際部署在東京區後做過的測試。測自動銷毀時，暫時把時間縮短成閒置 3 分鐘、上限 5 分鐘，不必真的等兩小時。
 
-### 2026-12-24：第一版上線
+### 功能
 
-| 項目 | 結果 |
+| 測試 | 結果 |
 |---|---|
-| CloudFormation 部署 | 成功。過程中發現 Lambda 需要讀 SSM 公開參數的權限（啟動範本用 `resolve:ssm` 取映像檔），補上後正常 |
-| 開機速度 | 17:28:13 開機，17:29:26 就緒，約 75 秒 |
-| 主機端檢查（透過 Systems Manager） | WireGuard 監聽 51820、NAT 與 IP 轉送已開、閒置計時器運作、上限關機已排程 |
-| Windows 連線 | 出口 IP 為主機的東京公網 IP，主機端看得到握手與流量 |
+| CloudFormation 部署 | 成功 |
+| 開機到就緒 | 約 70～75 秒（開機腳本本身約 45 秒） |
+| 連線 | Windows 匯入設定檔後，出口 IP 是主機的東京公網 IP；主機端看得到握手與流量 |
 | 關機 | 主機 terminated、S3 清空、控制頁顯示沒有主機 |
-| 計費殘留 | 全部區域都沒有 EC2；東京區沒有殘留磁碟、彈性 IP、NAT Gateway、負載平衡器、快照 |
+| 計費殘留 | 關機後沒有殘留的主機、磁碟、彈性 IP、快照 |
+| 主機端設定（透過 Systems Manager 檢查） | IPv6 也導進通道（`::/0`）、MTU 1420、NAT 與 IP 轉送已開、閒置檢查每分鐘執行、上限關機已排程、開機日誌裡沒有私鑰 |
+| 主控台手動建置用的開機腳本 `manual/user-data.sh` | 與範本版行為一致 |
 
-### 2026-12-24：獨立程式審查
+### 驗證
 
-另外派一個 AI 代理（Claude Opus）只讀不改地審查整套，回報的問題與處理：
-
-| 類別 | 問題 | 處理 |
-|---|---|---|
-| 必修 | 開機用網址觸發，加上頁面自動重新整理，可能在別處關機後又開一台 | 改成按按鈕（POST），打開網頁只查狀態 |
-| 必修 | 剛開機時立刻查詢可能查不到新主機（EC2 資料有幾秒延遲），連點會開兩台 | 直接用開機 API 回傳的主機 ID |
-| 必修 | 用戶端只把 IPv4 導進通道，IPv6 會繞過 VPN | `AllowedIPs` 加 `::/0` |
-| 建議 | 主機被 AWS 重開後，上限關機排程會消失 | EventBridge 每 10 分鐘外部檢查 |
-| 建議 | 開機腳本中途失敗會留下半套主機、頁面卡在開機中 | 失敗即自毀；外部檢查刪除 10 分鐘還沒就緒的主機 |
-| 建議 | 拿不到公網 IP 仍顯示就緒 | 拿不到就算失敗 |
-| 建議 | QR 圖可能比設定檔晚到 | 先傳 QR 再傳設定檔 |
-| 建議 | 參數填小數會讓閒置檢查失效 | 參數加整數範圍限制 |
-| 建議 | Lambda 開機權限過寬 | 限定只能用這份啟動範本與相關資源 |
-| 建議 | 第一次部署失敗後無法重跑 | `deploy.ps1` 偵測 `ROLLBACK_COMPLETE` |
-| 小問題 | MTU、S3 未強制 HTTPS、日誌沒有保留期限 | MTU 1420、S3 拒絕非 HTTPS、日誌保留 30 天 |
-
-### 2026-12-28：Google 登入
-
-| 項目 | 結果 |
+| 測試 | 結果 |
 |---|---|
-| 沒帶 Token 呼叫 | 401，不執行任何動作 |
-| 帶假 Token 呼叫 | 401 |
-| 用不在允許清單的 Google 帳號登入 | 403，顯示「此帳號沒有權限」 |
-| 用允許的帳號登入 | 成功，顯示「目前沒有 VPN 機器」 |
-| 開機 | 09:59:36 開機，10:00:47 就緒（約 70 秒） |
-| Windows 連線 | 出口 IP 為主機的東京公網 IP |
-| 關機 | 主機 terminated、S3 清空 |
+| Google 模式：沒帶 Token、帶假 Token | 401，不執行任何動作 |
+| Google 模式：用不在允許清單的帳號登入 | 403，顯示「此帳號沒有權限」 |
+| Google 模式：用允許的帳號登入 | 成功 |
+| 密碼模式：部署 | `deploy.ps1` 自動產生 32 碼密碼，書籤寫成 `網址/#key=密碼` |
+| 密碼模式：控制頁 | 顯示密碼框，不載入 Google 元件 |
+| 密碼模式：不帶密碼／錯密碼／對密碼 | 401／401／200 |
 
-### 2026-12-28：審查修正後的自動銷毀測試
+### 自動銷毀
 
-為了不真的等兩小時，測試時暫時把時間縮短，測完改回 30 分鐘／120 分鐘。
+| 測試 | 結果 |
+|---|---|
+| 閒置銷毀（暫設 3 分鐘，不連線） | 就緒後約 3.5 分鐘主機自己關機 |
+| 上限銷毀（暫設 5 分鐘） | 開機後約 5.5 分鐘主機自己關機（開機腳本在開機後約 30 秒才排程，時間吻合） |
+| 開機腳本失敗 | 腳本中途出錯時主機立刻自毀，沒有留下計費主機 |
+| 外部定時檢查 | 每 10 分鐘執行一次，沒有誤刪剛開的主機 |
 
-| 測試 | 暫用參數 | 過程 | 結果 |
-|---|---|---|---|
-| 收窄後的開機權限 | — | 從控制頁按開機 | 正常開機 |
-| 主機端設定 | — | 透過 Systems Manager 檢查 | `::/0`、MTU 1420、每分鐘閒置檢查都生效；開機日誌裡沒有私鑰；開機腳本 45 秒跑完 |
-| 閒置銷毀 | 閒置 3 分鐘 | 10:14:45 就緒，不連線 | **10:18:13** 主機自己關機 ✅ |
-| 上限銷毀 | 上限 5 分鐘 | 10:19:24 開機 | **10:25:10** 主機自己關機 ✅（開機腳本在開機後約 30 秒才排程，時間吻合） |
-| 外部檢查 | — | 直接觸發 Lambda 定時檢查 | 正常執行，沒有誤刪剛開的主機 |
-| 定時規則 | — | 查 EventBridge | 每 10 分鐘一次，啟用中 |
+### 設計審查發現並已處理的問題
 
-### 2026-12-28：密碼模式與主控台手動建置的開機腳本
+開發過程中另外請 AI 代理做了獨立審查。下列問題已經修正，也是現在這些設計的由來：
 
-| 測試 | 過程 | 結果 |
-|---|---|---|
-| 密碼模式部署 | 另建一個測試 stack，不填 Google 用戶端 ID，`deploy.ps1` 自動產生密碼 | 產生 32 碼密碼，書籤寫成 `網址/#key=密碼` ✅ |
-| 密碼模式控制頁 | 打開網頁 | 顯示密碼框、不載入 Google 元件 ✅ |
-| 密碼驗證 | 不帶密碼／帶錯密碼／帶對密碼查狀態 | 401／401／200 ✅；測完刪除測試 stack |
-| 手動建置用的開機腳本 `manual/user-data.sh` | 用啟動範本開一台主機、改用這份腳本 | 11:08:21 開機，11:09:32 就緒（腳本 42 秒）；`::/0`、MTU 1420、閒置計時器、上限排程都正確，日誌無私鑰 ✅ |
-| 開機腳本忘了改 bucket 名稱 | 測試過程實際發生 | 腳本在最後上傳時失敗並自毀，沒有留下計費主機；之後在腳本開頭加了檢查，沒改就立刻停止 |
-| 部署腳本在全新帳號 | 新 stack 的 Lambda 還沒執行過，日誌群組不存在，設定保留期限失敗 | 修正為先建日誌群組再設定 ✅ |
-| Google 模式更新後 | 正式環境重新部署 | 控制頁顯示 Google 登入按鈕、未登入請求 401、定時清理正常 ✅ |
+| 問題 | 處理 |
+|---|---|
+| 用網址觸發開機，加上頁面自動重新整理，可能在別處關機後又開一台 | 開關機改成按按鈕（POST），打開網頁只查狀態 |
+| 剛開機時立刻查詢，可能查不到新主機（EC2 資料有幾秒延遲），連點會開兩台 | 直接用開機 API 回傳的主機 ID |
+| 用戶端只把 IPv4 導進通道，IPv6 會繞過 VPN | `AllowedIPs` 加 `::/0` |
+| 主機被 AWS 重開後，上限關機排程會消失 | EventBridge 每 10 分鐘外部檢查 |
+| 開機腳本中途失敗會留下半套主機 | 失敗即自毀；外部檢查刪除 10 分鐘還沒就緒的主機 |
+| Lambda 開機權限過寬 | 限定只能用這份啟動範本與相關資源 |
+| 同一區域建多套會互相誤刪主機 | 主機標籤值用 stack 名稱，每套只管自己的 |
+| 新 stack 的日誌群組還不存在，設定保留期限失敗 | 先建日誌群組再設定 |
+| 手動建置時忘了改開機腳本的 bucket 名稱 | 腳本開頭檢查，沒改就立刻停止 |
+| 密碼模式書籤網址多一個 `/` 時按鈕失效 | 控制頁的請求固定送到網站根目錄 |
 
 ---
 
@@ -986,18 +969,19 @@ aws cloudformation delete-stack --stack-name aws-vpn --region ap-northeast-1   #
 
 ```powershell
 # 目前有沒有 VPN 主機
+# <區域> 換成這套所在的區域代碼，例如 ap-northeast-1
 # 標籤值：CloudFormation 部署＝stack 名稱（預設 aws-vpn）；主控台手動建置＝wg
-aws ec2 describe-instances --filters Name=tag:aws-vpn,Values=aws-vpn Name=instance-state-name,Values=pending,running --query "Reservations[].Instances[].[InstanceId,State.Name,PublicIpAddress,LaunchTime]" --output table
+aws ec2 describe-instances --region <區域> --filters Name=tag:aws-vpn,Values=aws-vpn Name=instance-state-name,Values=pending,running --query "Reservations[].Instances[].[InstanceId,State.Name,PublicIpAddress,LaunchTime]" --output table
 
 # 進主機（不需要 SSH）
-aws ssm start-session --target <instance-id>
+aws ssm start-session --region <區域> --target <instance-id>
 # 主機上：開機日誌 /var/log/aws-vpn.log；通道狀態 sudo wg show
 
 # 主機開機過程的主控台輸出（開機失敗時看）
-aws ec2 get-console-output --instance-id <instance-id> --latest --output text
+aws ec2 get-console-output --region <區域> --instance-id <instance-id> --latest --output text
 
 # stack 最近的事件（部署失敗時看）
-aws cloudformation describe-stack-events --stack-name aws-vpn --max-items 20
+aws cloudformation describe-stack-events --region <區域> --stack-name aws-vpn --max-items 20
 ```
 
 | 狀況 | 原因與處理 |
